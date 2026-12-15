@@ -1,0 +1,46 @@
+name: Build S5 SPP Tester APK
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 's5-spp-android/**'
+      - '.github/workflows/build-s5-spp-apk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-s5-spp-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug APK
+        working-directory: s5-spp-android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: S5SppTester-debug-apk
+          path: s5-spp-android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
