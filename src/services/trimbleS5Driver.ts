@@ -2624,10 +2624,37 @@ export class TrimbleS5Driver {
 
   private startSimulatorLoop() {
     if (this.simTimer !== null) window.clearInterval(this.simTimer);
+    let lastIdleEmitAt = 0;
     this.simTimer = window.setInterval(() => {
+      const now = Date.now();
+      const isSlewingNow =
+        Boolean(
+          this.telemetry.isSlewing &&
+            this.telemetry.targetAngleHaRad !== undefined &&
+            this.telemetry.targetAngleVaRad !== undefined
+        ) || this.slewLoopActive;
+      const isActiveTracking =
+        this.telemetry.edmMode === 'TRK' &&
+        this.telemetry.prismLocked &&
+        this.telemetry.trackingMode !== 'MANUAL' &&
+        !this.telemetry.isSlewing &&
+        !this.slewLoopActive;
+      const isActive = isSlewingNow || isActiveTracking || this.telemetry.isMeasuring;
+
+      // When stationary/idle, throttle background tilt jitter & telemetry emission to ~1Hz
+      // so the UI (especially mobile pan/pinch-zoom) isn't saturated with 5.5Hz re-renders.
+      if (!isActive && now - lastIdleEmitAt < 950) {
+        return;
+      }
+
+      const prevX = this.telemetry.tiltXSec;
+      const prevY = this.telemetry.tiltYSec;
+      const prevOut = this.telemetry.tiltOutOfRange;
+      const prevWarn = this.telemetry.lastWarning;
+
       if (this.simManualTilt) {
-        const jitterX = Math.sin(Date.now() / 1900) * 0.15;
-        const jitterY = Math.cos(Date.now() / 2300) * 0.15;
+        const jitterX = Math.sin(now / 1900) * 0.15;
+        const jitterY = Math.cos(now / 2300) * 0.15;
         const x = Number((this.simManualTilt.x + jitterX).toFixed(1));
         const y = Number((this.simManualTilt.y + jitterY).toFixed(1));
         this.telemetry.tiltXSec = x;
@@ -2637,17 +2664,24 @@ export class TrimbleS5Driver {
         this.telemetry.compensatorStatus = out ? 0x01 : 0x02;
         this.telemetry.lastWarning = out ? 'チルト補償範囲外（要整準）' : undefined;
       } else {
-        this.telemetry.tiltXSec = Number((1.2 + Math.sin(Date.now() / 2400) * 0.4).toFixed(1));
-        this.telemetry.tiltYSec = Number((-0.8 + Math.cos(Date.now() / 3100) * 0.4).toFixed(1));
+        this.telemetry.tiltXSec = Number((1.2 + Math.sin(now / 2400) * 0.4).toFixed(1));
+        this.telemetry.tiltYSec = Number((-0.8 + Math.cos(now / 3100) * 0.4).toFixed(1));
         this.telemetry.tiltOutOfRange = false;
         this.telemetry.compensatorStatus = 0x02;
       }
+
+      let stateMutated =
+        prevX !== this.telemetry.tiltXSec ||
+        prevY !== this.telemetry.tiltYSec ||
+        prevOut !== this.telemetry.tiltOutOfRange ||
+        prevWarn !== this.telemetry.lastWarning;
 
       if (
         this.telemetry.isSlewing &&
         this.telemetry.targetAngleHaRad !== undefined &&
         this.telemetry.targetAngleVaRad !== undefined
       ) {
+        stateMutated = true;
         const dHa = signedAngleDiffRad(this.telemetry.targetAngleHaRad, this.telemetry.haRad);
         const dVa = signedAngleDiffRad(this.telemetry.targetAngleVaRad, this.telemetry.vaRad);
         const step = degToRad(18);
@@ -2674,17 +2708,24 @@ export class TrimbleS5Driver {
             this.telemetry.vaRad + Math.sign(dVa) * Math.min(Math.abs(dVa), step)
           );
         }
-      } else if (
-        this.telemetry.edmMode === 'TRK' &&
-        this.telemetry.prismLocked &&
-        this.telemetry.trackingMode !== 'MANUAL' &&
-        !this.telemetry.isSlewing &&
-        !this.slewLoopActive
-      ) {
+      } else if (isActiveTracking) {
+        const prevHa = this.telemetry.haRad;
+        const prevVa = this.telemetry.vaRad;
+        const prevSd = this.telemetry.sd;
         this.syncSimFromPrism();
+        if (
+          prevHa !== this.telemetry.haRad ||
+          prevVa !== this.telemetry.vaRad ||
+          prevSd !== this.telemetry.sd
+        ) {
+          stateMutated = true;
+        }
       }
 
-      this.emitTelemetry();
+      if (isActive || stateMutated) {
+        lastIdleEmitAt = now;
+        this.emitTelemetry();
+      }
     }, 180);
   }
 

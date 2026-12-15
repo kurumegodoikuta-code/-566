@@ -281,6 +281,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 allowContentAccess = true
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
 
@@ -425,7 +428,17 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         // Request BT permissions cleanly on startup if missing
         ensureBluetoothPermissions(silentIfGranted = true)
 
-        webView.loadUrl("https://appassets.androidplatform.net/index.html")
+        val restoredWebView = savedInstanceState?.getBundle("webViewState")?.let { wvBundle ->
+            webView.restoreState(wvBundle) != null
+        } ?: false
+        if (!restoredWebView) {
+            webView.loadUrl("https://appassets.androidplatform.net/index.html")
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -1469,6 +1482,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         outState.putString("pendingSaveMime", pendingSaveMime)
         if (pendingSaveFilename != null) {
             outState.putString("pendingSaveFilename", pendingSaveFilename)
+        }
+        if (::webView.isInitialized) {
+            val wvBundle = Bundle()
+            webView.saveState(wvBundle)
+            outState.putBundle("webViewState", wvBundle)
         }
     }
 

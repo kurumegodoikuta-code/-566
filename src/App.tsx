@@ -134,7 +134,71 @@ const JOBS_STORAGE_KEY = 's5_sokurimo_jobs_v1';
 const ACTIVE_JOB_KEY = 's5_sokurimo_active_job_v1';
 const SETTINGS_STORAGE_KEY = 's5_sokurimo_settings_v1';
 const LAST_TAB_KEY = 's5_sokurimo_last_tab_v1';
+const ACTIVE_TAB_KEY = 's5_sokurimo_active_tab_v1';
+const INSPECT_SUBTAB_KEY = 's5_sokurimo_inspect_subtab_v1';
+const SETUP_RETURN_TAB_KEY = 's5_sokurimo_setup_return_tab_v1';
+const CAMERA_RETURN_TAB_KEY = 's5_sokurimo_camera_return_tab_v1';
+const CROSS_SECTION_UI_KEY = 's5_sokurimo_cross_section_ui_v1';
+const SPLASH_SHOWN_SESSION_KEY = 's5_sokurimo_splash_shown_v1';
 const PIN_IMMERSIVE_STORAGE_KEY = 's5_android_pin_immersive_v1';
+
+const VALID_APP_TABS: ReadonlySet<string> = new Set<AppTab>([
+  'home',
+  'jobs',
+  'observe',
+  'fieldbook',
+  'cross_section',
+  'stakeout',
+  'cogo',
+  'browse',
+  'traverse',
+  'exchange',
+  'settings',
+  'map',
+  'plane_table',
+  'camera',
+  'tie',
+  'setup',
+  'inspect',
+]);
+
+function loadSavedAppTab(key: string, fallback: AppTab): AppTab {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw && VALID_APP_TABS.has(raw)) {
+      return raw === 'tie' ? 'inspect' : (raw as AppTab);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
+function loadSavedCrossSectionUi(): {
+  screen: 'hub' | 'work';
+  mode: CrossSectionRecord['mode'];
+} {
+  try {
+    const raw = localStorage.getItem(CROSS_SECTION_UI_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        screen?: string;
+        mode?: string;
+      };
+      const screen = parsed.screen === 'work' ? 'work' : 'hub';
+      const mode: CrossSectionRecord['mode'] =
+        parsed.mode === 'longitudinal' ||
+        parsed.mode === 'radial_cross' ||
+        parsed.mode === 'cross'
+          ? parsed.mode
+          : 'cross';
+      return {screen, mode};
+    }
+  } catch {
+    // ignore
+  }
+  return {screen: 'hub', mode: 'cross'};
+}
 
 const TAB_TITLES: Record<AppTab, string> = {
   home: 'ホーム',
@@ -346,12 +410,22 @@ export default function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
 
-  const [activeTab, setActiveTab] = useState<AppTab>('home');
-  const [inspectSubTab, setInspectSubTab] = useState<'inspect' | 'tie'>('inspect');
+  const [activeTab, setActiveTab] = useState<AppTab>(() =>
+    loadSavedAppTab(ACTIVE_TAB_KEY, 'home')
+  );
+  const [inspectSubTab, setInspectSubTab] = useState<'inspect' | 'tie'>(() => {
+    try {
+      if (localStorage.getItem(ACTIVE_TAB_KEY) === 'tie') return 'tie';
+      const saved = localStorage.getItem(INSPECT_SUBTAB_KEY);
+      if (saved === 'tie' || saved === 'inspect') return saved;
+    } catch {
+      // ignore
+    }
+    return 'inspect';
+  });
   const [lastActiveTab, setLastActiveTab] = useState<AppTab>(() => {
-    const saved = localStorage.getItem(LAST_TAB_KEY) as AppTab | null;
-    if (saved === 'tie') return 'inspect';
-    return saved && saved !== 'home' ? saved : 'observe';
+    const saved = loadSavedAppTab(LAST_TAB_KEY, 'observe');
+    return saved !== 'home' ? saved : 'observe';
   });
 
   const job = jobs.find((j) => j.id === activeJobId) ?? jobs[0];
@@ -393,19 +467,36 @@ export default function App() {
   );
   const [mapFocusSeq, setMapFocusSeq] = useState<number>(0);
   const [prevStationName, setPrevStationName] = useState<string | null>(null);
-  const [setupReturnTab, setSetupReturnTab] = useState<AppTab>('observe');
-  const [crossSectionScreen, setCrossSectionScreen] = useState<'hub' | 'work'>('hub');
-  const [crossSectionMode, setCrossSectionMode] = useState<CrossSectionRecord['mode']>('cross');
+  const [setupReturnTab, setSetupReturnTab] = useState<AppTab>(() =>
+    loadSavedAppTab(SETUP_RETURN_TAB_KEY, 'observe')
+  );
+  const [crossSectionScreen, setCrossSectionScreen] = useState<'hub' | 'work'>(
+    () => loadSavedCrossSectionUi().screen
+  );
+  const [crossSectionMode, setCrossSectionMode] = useState<CrossSectionRecord['mode']>(
+    () => loadSavedCrossSectionUi().mode
+  );
   const [crossSectionSamples, setCrossSectionSamples] = useState<CrossSectionSample[]>([]);
   const [showTargetModal, setShowTargetModal] = useState<boolean>(false);
   const [showLevelModal, setShowLevelModal] = useState<boolean>(false);
-  const [showSplash, setShowSplash] = useState<boolean>(true);
+  const [showSplash, setShowSplash] = useState<boolean>(() => {
+    try {
+      if (sessionStorage.getItem(SPLASH_SHOWN_SESSION_KEY) === '1') return false;
+      const savedTab = loadSavedAppTab(ACTIVE_TAB_KEY, 'home');
+      if (savedTab !== 'home') return false;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
   const [stationConfirmOpen, setStationConfirmOpen] = useState<boolean>(false);
   const [retroactiveStationEditOpen, setRetroactiveStationEditOpen] = useState<boolean>(false);
   const [pointVisibilityOpen, setPointVisibilityOpen] = useState<boolean>(false);
   const [cameraTargetPoint, setCameraTargetPoint] = useState<SurveyPoint | null>(null);
   const [cameraAutoCapture, setCameraAutoCapture] = useState<boolean>(false);
-  const [cameraReturnTab, setCameraReturnTab] = useState<AppTab>('map');
+  const [cameraReturnTab, setCameraReturnTab] = useState<AppTab>(() =>
+    loadSavedAppTab(CAMERA_RETURN_TAB_KEY, 'map')
+  );
   const [settingsRequest, setSettingsRequest] = useState<
     {section: SettingsSection; seq: number} | undefined
   >(undefined);
@@ -525,6 +616,11 @@ export default function App() {
   }, [connectionMode]);
 
   useEffect(() => {
+    try {
+      sessionStorage.setItem(SPLASH_SHOWN_SESSION_KEY, '1');
+    } catch {
+      // ignore
+    }
     if (!showSplash) return;
     const timer = window.setTimeout(() => setShowSplash(false), 1300);
     return () => window.clearTimeout(timer);
@@ -621,20 +717,54 @@ export default function App() {
   }, [activeTab]);
 
   useEffect(() => {
-    if (activeTab !== 'home' && activeTab !== 'setup') {
-      const persisted = activeTab === 'tie' ? 'inspect' : activeTab;
-      setLastActiveTab(persisted);
-      localStorage.setItem(LAST_TAB_KEY, persisted);
+    try {
+      localStorage.setItem(ACTIVE_TAB_KEY, activeTab);
+      localStorage.setItem(INSPECT_SUBTAB_KEY, inspectSubTab);
+      localStorage.setItem(SETUP_RETURN_TAB_KEY, setupReturnTab);
+      localStorage.setItem(CAMERA_RETURN_TAB_KEY, cameraReturnTab);
+      localStorage.setItem(
+        CROSS_SECTION_UI_KEY,
+        JSON.stringify({screen: crossSectionScreen, mode: crossSectionMode})
+      );
+      if (activeTab !== 'home' && activeTab !== 'setup') {
+        const persisted = activeTab === 'tie' ? 'inspect' : activeTab;
+        setLastActiveTab(persisted);
+        localStorage.setItem(LAST_TAB_KEY, persisted);
+      }
+    } catch {
+      // ignore storage errors
     }
-  }, [activeTab]);
+  }, [
+    activeTab,
+    inspectSubTab,
+    setupReturnTab,
+    cameraReturnTab,
+    crossSectionScreen,
+    crossSectionMode,
+  ]);
 
   // Connect simulator on boot
   useEffect(() => {
     const driver = driverRef.current!;
     const unsubTel = driver.subscribeTelemetry((t, p) => {
       setTelemetry(t);
-      setSimPrism(p);
-      setFtJoystickConfig(driver.getFtJoystickConfig());
+      setSimPrism((prev) =>
+        prev.x === p.x && prev.y === p.y && prev.z === p.z ? prev : p
+      );
+      const nextJoy = driver.getFtJoystickConfig();
+      setFtJoystickConfig((prev) =>
+        prev.presetId === nextJoy.presetId &&
+        prev.up === nextJoy.up &&
+        prev.down === nextJoy.down &&
+        prev.left === nextJoy.left &&
+        prev.right === nextJoy.right &&
+        prev.calibrated === nextJoy.calibrated &&
+        prev.speedLevels[0] === nextJoy.speedLevels[0] &&
+        prev.speedLevels[1] === nextJoy.speedLevels[1] &&
+        prev.speedLevels[2] === nextJoy.speedLevels[2]
+          ? prev
+          : nextJoy
+      );
 
       const prev = prevTelFlagsRef.current;
       const curSound = settingsRef.current.sound;

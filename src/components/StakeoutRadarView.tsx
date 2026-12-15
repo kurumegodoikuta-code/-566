@@ -145,10 +145,13 @@ export const StakeoutRadarView: React.FC<StakeoutRadarViewProps> = ({
     Math.min(radarRadiusPx * 0.65, (toleranceMm / 1000) * pxPerMeter)
   );
 
+  const svgRectRef = useRef<DOMRect | null>(null);
+
   // Interactive simulator tap/drag on white radar
   const moveSimFromPointer = (clientX: number, clientY: number) => {
     if (!isSimulator || !svgRef.current) return;
-    const rect = svgRef.current.getBoundingClientRect();
+    const rect = svgRectRef.current ?? svgRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const sx = ((clientX - rect.left) / rect.width) * size.w;
     const sy = ((clientY - rect.top) / rect.height) * size.h;
     const effPpm = isFarChevronMode ? radarRadiusPx / 15 : pxPerMeter;
@@ -248,10 +251,16 @@ export const StakeoutRadarView: React.FC<StakeoutRadarViewProps> = ({
           ref={svgRef}
           viewBox={`0 0 ${size.w} ${size.h}`}
           preserveAspectRatio="none"
-          className={`w-full h-full block ${isSimulator ? 'cursor-crosshair' : ''}`}
+          style={{touchAction: 'none'}}
+          className={`w-full h-full block touch-none ${isSimulator ? 'cursor-crosshair' : ''}`}
           onPointerDown={(e) => {
             if (!isSimulator) return;
-            (e.currentTarget as Element).setPointerCapture(e.pointerId);
+            svgRectRef.current = e.currentTarget.getBoundingClientRect();
+            try {
+              (e.currentTarget as Element).setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
             setIsDraggingSim(true);
             moveSimFromPointer(e.clientX, e.clientY);
           }}
@@ -259,8 +268,14 @@ export const StakeoutRadarView: React.FC<StakeoutRadarViewProps> = ({
             if (!isSimulator || !isDraggingSim) return;
             moveSimFromPointer(e.clientX, e.clientY);
           }}
-          onPointerUp={() => setIsDraggingSim(false)}
-          onPointerCancel={() => setIsDraggingSim(false)}
+          onPointerUp={() => {
+            svgRectRef.current = null;
+            setIsDraggingSim(false);
+          }}
+          onPointerCancel={() => {
+            svgRectRef.current = null;
+            setIsDraggingSim(false);
+          }}
         >
           <rect x="0" y="0" width={size.w} height={size.h} fill="#FFFFFF" />
 

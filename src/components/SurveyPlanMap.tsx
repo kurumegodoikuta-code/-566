@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
   Camera,
   Check,
@@ -347,13 +347,29 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const svgTransformRef = useRef<HTMLDivElement | null>(null);
   const overlayFileRef = useRef<HTMLInputElement | null>(null);
   const activePointersRef = useRef<Map<number, {x: number; y: number}>>(new Map());
   const wasMultiTouchRef = useRef(false);
+  const pinchEndedAtRef = useRef(0);
+  const pinchPointerIdsRef = useRef<[number, number] | null>(null);
   const pinchStateRef = useRef<{
     dist: number;
     ppm: number;
     worldMid: {x: number; y: number};
+  } | null>(null);
+  const wrapRectRef = useRef<DOMRect | null>(null);
+  const pendingViewRef = useRef<{cx: number; cy: number; ppm: number} | null>(null);
+  const gestureRafRef = useRef<number | null>(null);
+  const panDragRef = useRef<{
+    pointerId: number;
+    clientX: number;
+    clientY: number;
+    cx: number;
+    cy: number;
+    ppm: number;
+    startedOnNode: boolean;
+    moved: boolean;
   } | null>(null);
   const [internalExpanded, setInternalExpanded] = useState(false);
   const [canvasSize, setCanvasSize] = useState<{width: number; height: number}>({
@@ -446,6 +462,12 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
 
   const [center, setCenter] = useState<{cx: number; cy: number}>(() => computeInitialFit().center);
   const [pixelsPerMeter, setPixelsPerMeter] = useState<number>(() => computeInitialFit().ppm);
+  const centerRef = useRef(center);
+  centerRef.current = center;
+  const ppmRef = useRef(pixelsPerMeter);
+  ppmRef.current = pixelsPerMeter;
+  const viewSizeRef = useRef({w: viewWidth, h: viewHeight});
+  viewSizeRef.current = {w: viewWidth, h: viewHeight};
   const [interactionMode, setInteractionMode] = useState<
     | 'pan'
     | 'turn_ts'
@@ -509,12 +531,6 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
   useEffect(() => {
     onInteractionModeChange?.(interactionMode);
   }, [interactionMode, onInteractionModeChange]);
-  const [dragStart, setDragStart] = useState<{
-    clientX: number;
-    clientY: number;
-    cx: number;
-    cy: number;
-  } | null>(null);
   const pointerMovedRef = useRef(false);
   const [selectedPtId, setSelectedPtId] = useState<string | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
@@ -620,6 +636,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
     const update = () => {
       const w = Math.max(200, Math.round(el.clientWidth));
       const h = Math.max(160, Math.round(el.clientHeight));
+      wrapRectRef.current = el.getBoundingClientRect();
       setCanvasSize((prev) =>
         prev.width === w && prev.height === h ? prev : {width: w, height: h}
       );
@@ -994,16 +1011,185 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
     e.target.value = '';
   };
 
-  const getSvgCoords = (clientX: number, clientY: number) => {
-    const svg = svgRef.current;
-    if (!svg) return {sx: viewWidth / 2, sy: viewHeight / 2};
-    const rect = svg.getBoundingClientRect();
+  const refreshWrapRect = () => {
+    const el = canvasWrapRef.current;
+    if (el) {
+      wrapRectRef.current = el.getBoundingClientRect();
+    }
+    return wrapRectRef.current;
+  };
+
+  const getSvgCoordsFrom = (
+    clientX: number,
+    clientY: number,
+    refCx = centerRef.current.cx,
+    refCy = centerRef.current.cy,
+    refPpm = ppmRef.current
+  ) => {
+    void refCx;
+    void refCy;
+    void refPpm;
+    const rect = wrapRectRef.current ?? refreshWrapRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return {sx: viewWidth / 2, sy: viewHeight / 2};
+    }
     const sx = ((clientX - rect.left) / rect.width) * viewWidth;
     const sy = ((clientY - rect.top) / rect.height) * viewHeight;
     return {sx, sy};
   };
 
+  const getSvgCoords = (clientX: number, clientY: number) =>
+    getSvgCoordsFrom(clientX, clientY);
+
+  const worldFromScreenView = (
+    sx: number,
+    sy: number,
+    vCx: number,
+    vCy: number,
+    vPpm: number
+  ) => ({
+    x: vCy - (sy - viewSizeRef.current.h / 2) / vPpm,
+    y: vCx + (sx - viewSizeRef.current.w / 2) / vPpm,
+  });
+
+  const applyGpuViewTransform = (nextCx: number, nextCy: number, nextPpm: number) => {
+    pendingViewRef.current = {cx: nextCx, cy: nextCy, ppm: nextPpm};
+    if (gestureRafRef.current !== null) return;
+    gestureRafRef.current = window.requestAnimationFrame(() => {
+      gestureRafRef.current = null;
+      const target = pendingViewRef.current;
+      const el = svgTransformRef.current;
+      if (!target || !el) return;
+      const baseCx = centerRef.current.cx;
+      const baseCy = centerRef.current.cy;
+      const basePpm = ppmRef.current;
+      const {w, h} = viewSizeRef.current;
+      const rect = wrapRectRef.current;
+      const cssScaleX = rect && rect.width > 0 ? w / rect.width : 1;
+      const cssScaleY = rect && rect.height > 0 ? h / rect.height : 1;
+      const scale = target.ppm / basePpm;
+      const txSvg = (w / 2) * (1 - scale) + (baseCx - target.cx) * target.ppm;
+      const tySvg = (h / 2) * (1 - scale) - (baseCy - target.cy) * target.ppm;
+      el.style.transform = `translate3d(${txSvg / cssScaleX}px, ${tySvg / cssScaleY}px, 0) scale(${scale})`;
+    });
+  };
+
+  const commitPendingGestureView = () => {
+    if (gestureRafRef.current !== null) {
+      window.cancelAnimationFrame(gestureRafRef.current);
+      gestureRafRef.current = null;
+    }
+    const target = pendingViewRef.current;
+    if (!target) {
+      if (svgTransformRef.current) {
+        svgTransformRef.current.style.transform = '';
+      }
+      return;
+    }
+    pendingViewRef.current = null;
+    const changed =
+      Math.abs(target.cx - centerRef.current.cx) > 1e-6 ||
+      Math.abs(target.cy - centerRef.current.cy) > 1e-6 ||
+      Math.abs(target.ppm - ppmRef.current) > 1e-6;
+    if (changed) {
+      centerRef.current = {cx: target.cx, cy: target.cy};
+      ppmRef.current = target.ppm;
+      setCenter({cx: target.cx, cy: target.cy});
+      setPixelsPerMeter(target.ppm);
+    } else if (svgTransformRef.current) {
+      svgTransformRef.current.style.transform = '';
+    }
+  };
+
+  useLayoutEffect(() => {
+    if (svgTransformRef.current && !pendingViewRef.current) {
+      svgTransformRef.current.style.transform = '';
+    }
+  }, [center, pixelsPerMeter]);
+
+  useEffect(() => {
+    const clearStalePointers = () => {
+      if (activePointersRef.current.size === 0 && !pendingViewRef.current) return;
+      activePointersRef.current.clear();
+      pinchPointerIdsRef.current = null;
+      pinchStateRef.current = null;
+      panDragRef.current = null;
+      wasMultiTouchRef.current = false;
+      commitPendingGestureView();
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') clearStalePointers();
+    };
+    const svgEl = svgRef.current;
+    const preventNativePinch = (ev: TouchEvent) => {
+      if (ev.touches.length >= 2) {
+        ev.preventDefault();
+      }
+    };
+    if (svgEl) {
+      svgEl.addEventListener('touchstart', preventNativePinch, {passive: false});
+      svgEl.addEventListener('touchmove', preventNativePinch, {passive: false});
+    }
+    window.addEventListener('blur', clearStalePointers);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      if (svgEl) {
+        svgEl.removeEventListener('touchstart', preventNativePinch);
+        svgEl.removeEventListener('touchmove', preventNativePinch);
+      }
+      window.removeEventListener('blur', clearStalePointers);
+      document.removeEventListener('visibilitychange', onVisChange);
+      if (gestureRafRef.current !== null) {
+        window.cancelAnimationFrame(gestureRafRef.current);
+        gestureRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const shouldIgnoreNodeClick = () =>
+    wasMultiTouchRef.current || Date.now() - pinchEndedAtRef.current < 180;
+
+  const initPinchFromActivePointers = (svgEl: SVGSVGElement | null) => {
+    const entries = Array.from(activePointersRef.current.entries());
+    if (entries.length < 2) return;
+    const [id0, p0] = entries[0];
+    const [id1, p1] = entries[1];
+    pinchPointerIdsRef.current = [id0, id1];
+    if (svgEl) {
+      try {
+        svgEl.setPointerCapture(id0);
+      } catch {
+        // ignore if primary pointer cannot be captured
+      }
+      try {
+        svgEl.setPointerCapture(id1);
+      } catch {
+        // ignore
+      }
+    }
+    const curView = pendingViewRef.current ?? {
+      cx: centerRef.current.cx,
+      cy: centerRef.current.cy,
+      ppm: ppmRef.current,
+    };
+    const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    const midClientX = (p0.x + p1.x) / 2;
+    const midClientY = (p0.y + p1.y) / 2;
+    const {sx, sy} = getSvgCoords(midClientX, midClientY);
+    pinchStateRef.current = {
+      dist: Math.max(8, dist),
+      ppm: curView.ppm,
+      worldMid: worldFromScreenView(sx, sy, curView.cx, curView.cy, curView.ppm),
+    };
+    isDrawingMemoRef.current = false;
+    draftMemoStrokeRef.current = [];
+    setDraftMemoStroke([]);
+    panDragRef.current = null;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    refreshWrapRect();
+
     if (alignActive && mapOverlay && onUpdateMapOverlay) {
       const {sx, sy} = getSvgCoords(e.clientX, e.clientY);
       const oScr = worldToScreen(mapOverlay.centerX, mapOverlay.centerY);
@@ -1052,11 +1238,12 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
       return;
     }
 
-    const target = e.target as HTMLElement;
-    if (target.closest('[data-point-node="true"]')) return;
+    if (e.pointerType === 'mouse' && activePointersRef.current.size > 0 && !activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.clear();
+    }
 
+    // ALWAYS record every finger first so 2-finger pinch never gets blocked when touching points or GIS layers
     activePointersRef.current.set(e.pointerId, {x: e.clientX, y: e.clientY});
-    (e.currentTarget as Element).setPointerCapture(e.pointerId);
 
     if (activePointersRef.current.size === 1) {
       wasMultiTouchRef.current = false;
@@ -1064,35 +1251,25 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
 
     if (activePointersRef.current.size >= 2) {
       wasMultiTouchRef.current = true;
-      const pts = Array.from(activePointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const midClientX = (pts[0].x + pts[1].x) / 2;
-      const midClientY = (pts[0].y + pts[1].y) / 2;
-      const {sx, sy} = getSvgCoords(midClientX, midClientY);
-      pinchStateRef.current = {
-        dist: Math.max(10, dist),
-        ppm: pixelsPerMeter,
-        worldMid: screenToWorld(sx, sy),
-      };
-      isDrawingMemoRef.current = false;
-      draftMemoStrokeRef.current = [];
-      setDraftMemoStroke([]);
-      setDragStart(null);
+      initPinchFromActivePointers(svgRef.current);
       return;
     }
+
+    const target = e.target as HTMLElement;
+    const startedOnNode = Boolean(target.closest('[data-point-node="true"]'));
 
     if (cadDrawerOpen) {
       setCadDrawerOpen(false);
     }
 
-    if (interactionMode === 'move_prism' && isSimulator && !planeTableOnly) {
+    if (!startedOnNode && interactionMode === 'move_prism' && isSimulator && !planeTableOnly) {
       const {sx, sy} = getSvgCoords(e.clientX, e.clientY);
       const w = screenToWorld(sx, sy);
       onMoveSimPrism(Number(w.x.toFixed(3)), Number(w.y.toFixed(3)));
       return;
     }
 
-    if (interactionMode === 'add_memo' && onAddMemo) {
+    if (!startedOnNode && interactionMode === 'add_memo' && onAddMemo) {
       try {
         (e.currentTarget as SVGSVGElement).setPointerCapture(e.pointerId);
       } catch {
@@ -1107,13 +1284,31 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
       return;
     }
 
+    // Delay pointer capture until drag threshold when starting on a node so clean taps still trigger onClick
+    if (!startedOnNode) {
+      try {
+        (e.currentTarget as Element).setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+
     pointerMovedRef.current = false;
-    setDragStart({
+    const curView = pendingViewRef.current ?? {
+      cx: centerRef.current.cx,
+      cy: centerRef.current.cy,
+      ppm: ppmRef.current,
+    };
+    panDragRef.current = {
+      pointerId: e.pointerId,
       clientX: e.clientX,
       clientY: e.clientY,
-      cx: center.cx,
-      cy: center.cy,
-    });
+      cx: curView.cx,
+      cy: curView.cy,
+      ppm: curView.ppm,
+      startedOnNode,
+      moved: false,
+    };
   };
 
   const handleRectVertexPick = (picked: {x: number; y: number; name?: string}) => {
@@ -1192,22 +1387,39 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
       activePointersRef.current.set(e.pointerId, {x: e.clientX, y: e.clientY});
     }
 
-    if (activePointersRef.current.size === 2 && pinchStateRef.current) {
-      isDrawingMemoRef.current = false;
-      const pts = Array.from(activePointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const scale = dist / pinchStateRef.current.dist;
-      const newPpm = Math.max(0.001, Math.min(120, pinchStateRef.current.ppm * scale));
-      const midClientX = (pts[0].x + pts[1].x) / 2;
-      const midClientY = (pts[0].y + pts[1].y) / 2;
-      const {sx, sy} = getSvgCoords(midClientX, midClientY);
-      const wm = pinchStateRef.current.worldMid;
-      setPixelsPerMeter(newPpm);
-      setCenter({
-        cx: wm.y - (sx - viewWidth / 2) / newPpm,
-        cy: wm.x + (sy - viewHeight / 2) / newPpm,
-      });
-      return;
+    if (activePointersRef.current.size >= 2) {
+      if (!pinchStateRef.current) {
+        wasMultiTouchRef.current = true;
+        initPinchFromActivePointers(svgRef.current);
+      }
+      if (pinchStateRef.current) {
+        isDrawingMemoRef.current = false;
+        const pair = pinchPointerIdsRef.current;
+        const p0 =
+          (pair ? activePointersRef.current.get(pair[0]) : undefined) ??
+          Array.from(activePointersRef.current.values())[0];
+        const p1 =
+          (pair ? activePointersRef.current.get(pair[1]) : undefined) ??
+          Array.from(activePointersRef.current.values())[1];
+        if (!p0 || !p1) return;
+        const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+        const scale = dist / pinchStateRef.current.dist;
+        const newPpm = Math.max(0.001, Math.min(120, pinchStateRef.current.ppm * scale));
+        const midClientX = (p0.x + p1.x) / 2;
+        const midClientY = (p0.y + p1.y) / 2;
+        const {sx, sy} = getSvgCoords(midClientX, midClientY);
+        const wm = pinchStateRef.current.worldMid;
+        const nextCx = wm.y - (sx - viewWidth / 2) / newPpm;
+        const nextCy = wm.x + (sy - viewHeight / 2) / newPpm;
+        applyGpuViewTransform(nextCx, nextCy, newPpm);
+
+        // Re-baseline only on extreme continuous zoom/pan so background tiles & crisp SVG refresh smoothly
+        const relScale = newPpm / ppmRef.current;
+        if (relScale > 2.3 || relScale < 0.43) {
+          commitPendingGestureView();
+        }
+        return;
+      }
     }
 
     if (interactionMode === 'add_memo' && isDrawingMemoRef.current) {
@@ -1236,22 +1448,43 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
       onMoveSimPrism(Number(w.x.toFixed(3)), Number(w.y.toFixed(3)));
       return;
     }
-    if (!dragStart || !svgRef.current) return;
-    const rect = svgRef.current.getBoundingClientRect();
+
+    const pan = panDragRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    const rect = wrapRectRef.current ?? refreshWrapRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const scaleX = viewWidth / rect.width;
     const scaleY = viewHeight / rect.height;
-    const dxScreen = (e.clientX - dragStart.clientX) * scaleX;
-    const dyScreen = (e.clientY - dragStart.clientY) * scaleY;
-    if (Math.hypot(dxScreen, dyScreen) > 6) {
+    const dxScreen = (e.clientX - pan.clientX) * scaleX;
+    const dyScreen = (e.clientY - pan.clientY) * scaleY;
+    const movedDist = Math.hypot(dxScreen, dyScreen);
+
+    if (!pan.moved) {
+      const threshold = pan.startedOnNode ? 10 : 5;
+      if (movedDist <= threshold) return;
+      pan.moved = true;
       pointerMovedRef.current = true;
+      if (pan.startedOnNode) {
+        try {
+          (e.currentTarget as Element).setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      }
       if (gpsFollowRef.current) {
         setGpsFollow(false);
       }
     }
-    setCenter({
-      cx: dragStart.cx - dxScreen / pixelsPerMeter,
-      cy: dragStart.cy + dyScreen / pixelsPerMeter,
-    });
+
+    const nextCx = pan.cx - dxScreen / pan.ppm;
+    const nextCy = pan.cy + dyScreen / pan.ppm;
+    applyGpuViewTransform(nextCx, nextCy, pan.ppm);
+
+    const txPx = (centerRef.current.cx - nextCx) * pan.ppm;
+    const tyPx = -(centerRef.current.cy - nextCy) * pan.ppm;
+    if (Math.abs(txPx) > viewWidth * 0.65 || Math.abs(tyPx) > viewHeight * 0.65) {
+      commitPendingGestureView();
+    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -1273,11 +1506,40 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
     }
     const hadPinch = pinchStateRef.current !== null;
     if (activePointersRef.current.size < 2) {
+      if (hadPinch) {
+        pinchEndedAtRef.current = Date.now();
+        commitPendingGestureView();
+      }
       pinchStateRef.current = null;
+      pinchPointerIdsRef.current = null;
+      // If one finger remains after pinch, smoothly re-anchor single-finger pan to it
+      if (hadPinch && activePointersRef.current.size === 1) {
+        const [remId, remPt] = Array.from(activePointersRef.current.entries())[0];
+        const curView = pendingViewRef.current ?? {
+          cx: centerRef.current.cx,
+          cy: centerRef.current.cy,
+          ppm: ppmRef.current,
+        };
+        panDragRef.current = {
+          pointerId: remId,
+          clientX: remPt.x,
+          clientY: remPt.y,
+          cx: curView.cx,
+          cy: curView.cy,
+          ppm: curView.ppm,
+          startedOnNode: false,
+          moved: true,
+        };
+        return;
+      }
     }
     if (activePointersRef.current.size === 0) {
+      commitPendingGestureView();
+      const pan = panDragRef.current;
       const isCleanSingleTap =
-        Boolean(dragStart) &&
+        e.type !== 'pointercancel' &&
+        Boolean(pan) &&
+        !pan?.startedOnNode &&
         !pointerMovedRef.current &&
         !hadPinch &&
         !wasMultiTouchRef.current;
@@ -1332,7 +1594,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
         }
       }
       wasMultiTouchRef.current = false;
-      setDragStart(null);
+      panDragRef.current = null;
     }
   };
 
@@ -1466,6 +1728,38 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
     points.forEach((p) => map.set(p.id, p));
     return map;
   }, [points]);
+
+  const photoCountMaps = useMemo(() => {
+    const byId = new Map<string, number>();
+    const byName = new Map<string, number>();
+    for (const ph of photos) {
+      if (ph.pointId) byId.set(ph.pointId, (byId.get(ph.pointId) ?? 0) + 1);
+      if (ph.pointName) byName.set(ph.pointName, (byName.get(ph.pointName) ?? 0) + 1);
+    }
+    return {byId, byName};
+  }, [photos]);
+
+  const activeOrderMap = useMemo(() => {
+    const map = new Map<string, number>();
+    draftLineIds.forEach((id, idx) => {
+      if (!map.has(id)) map.set(id, idx + 1);
+    });
+    cadActivePointIds.forEach((id, idx) => {
+      if (!map.has(id)) map.set(id, idx + 1);
+    });
+    return map;
+  }, [draftLineIds, cadActivePointIds]);
+
+  const worldViewBounds = useMemo(() => {
+    const padX = 80 / Math.max(1e-6, pixelsPerMeter);
+    const padY = 80 / Math.max(1e-6, pixelsPerMeter);
+    return {
+      minX: center.cy - viewHeight / 2 / pixelsPerMeter - padX,
+      maxX: center.cy + viewHeight / 2 / pixelsPerMeter + padX,
+      minY: center.cx - viewWidth / 2 / pixelsPerMeter - padY,
+      maxY: center.cx + viewWidth / 2 / pixelsPerMeter + padY,
+    };
+  }, [center.cx, center.cy, pixelsPerMeter, viewWidth, viewHeight]);
 
   const stationScreen = worldToScreen(station.stationX, station.stationY);
   const bsScreen =
@@ -1686,18 +1980,15 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
       const isStation = isHighlightedSt || pt.name === station.stationName;
       const isStakeoutTarget = pt.id === stakeoutTargetId;
       const isSelected = pt.id === selectedPtId;
-      const draftOrderIdx = draftLineIds.indexOf(pt.id);
-      const cadOrderIdx = cadActivePointIds.indexOf(pt.id);
-      const activeOrderNum =
-        draftOrderIdx >= 0 ? draftOrderIdx + 1 : cadOrderIdx >= 0 ? cadOrderIdx + 1 : 0;
+      const activeOrderNum = activeOrderMap.get(pt.id) ?? 0;
       const isLastObserved =
         !isStation &&
         (lastObservedName
           ? pt.name === lastObservedName
           : observations[0]?.targetName === pt.name);
-      const ptPhotoCount = photos.filter(
-        (ph) => ph.pointId === pt.id || ph.pointName === pt.name
-      ).length;
+      const ptPhotoCount =
+        (photoCountMaps.byId.get(pt.id) ?? 0) ||
+        (photoCountMaps.byName.get(pt.name) ?? 0);
 
       const markerR =
         isHighlightedSt || isHighlightedBs
@@ -1928,9 +2219,10 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
     selectedPtId,
     draftLineIds,
     cadActivePointIds,
+    activeOrderMap,
     lastObservedName,
     observations,
-    photos,
+    photoCountMaps,
     showPointLabels,
     compactLabelSize,
     interactionMode,
@@ -3608,11 +3900,17 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
           </div>
         </div>
 
+        <div
+          ref={svgTransformRef}
+          className="w-full h-full touch-none"
+          style={{transformOrigin: '0 0', willChange: 'transform', touchAction: 'none'}}
+        >
         <svg
           ref={svgRef}
           viewBox={`0 0 ${viewWidth} ${viewHeight}`}
           preserveAspectRatio="none"
-          className={`w-full h-full block ${
+          style={{touchAction: 'none'}}
+          className={`w-full h-full block touch-none ${
             alignActive || interactionMode === 'move_prism' || interactionMode === 'add_memo'
               ? 'cursor-crosshair'
               : 'cursor-grab active:cursor-grabbing'
@@ -3739,6 +4037,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                     className="cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (shouldIgnoreNodeClick()) return;
                       if (interactionMode === 'delete_item') {
                         onDeleteLine?.(line.id);
                       } else if (interactionMode === 'parallel_line') {
@@ -3928,6 +4227,21 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                 {gl.features.map((feat) => {
                   const isSelectedGis = selectedGisFeat?.id === feat.id;
                   if (feat.geometryType === 'Polygon') {
+                    let fMinX = Infinity, fMaxX = -Infinity, fMinY = Infinity, fMaxY = -Infinity;
+                    for (const c of feat.coords) {
+                      if (c.x < fMinX) fMinX = c.x;
+                      if (c.x > fMaxX) fMaxX = c.x;
+                      if (c.y < fMinY) fMinY = c.y;
+                      if (c.y > fMaxY) fMaxY = c.y;
+                    }
+                    if (
+                      fMaxX < worldViewBounds.minX ||
+                      fMinX > worldViewBounds.maxX ||
+                      fMaxY < worldViewBounds.minY ||
+                      fMinY > worldViewBounds.maxY
+                    ) {
+                      return null;
+                    }
                     const ptsAttr = feat.coords
                       .map((c) => {
                         const s = worldToScreen(c.x, c.y);
@@ -3946,12 +4260,28 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                         className="cursor-pointer"
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (shouldIgnoreNodeClick()) return;
                           openGisFeaturePopup(feat, null);
                         }}
                       />
                     );
                   }
                   if (feat.geometryType === 'LineString') {
+                    let fMinX = Infinity, fMaxX = -Infinity, fMinY = Infinity, fMaxY = -Infinity;
+                    for (const c of feat.coords) {
+                      if (c.x < fMinX) fMinX = c.x;
+                      if (c.x > fMaxX) fMaxX = c.x;
+                      if (c.y < fMinY) fMinY = c.y;
+                      if (c.y > fMaxY) fMaxY = c.y;
+                    }
+                    if (
+                      fMaxX < worldViewBounds.minX ||
+                      fMinX > worldViewBounds.maxX ||
+                      fMaxY < worldViewBounds.minY ||
+                      fMinY > worldViewBounds.maxY
+                    ) {
+                      return null;
+                    }
                     const ptsAttr = feat.coords
                       .map((c) => {
                         const s = worldToScreen(c.x, c.y);
@@ -3979,6 +4309,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                           className="cursor-pointer"
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (shouldIgnoreNodeClick()) return;
                             openGisFeaturePopup(feat, null);
                           }}
                         />
@@ -3997,6 +4328,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                       className="cursor-pointer"
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (shouldIgnoreNodeClick()) return;
                         openGisFeaturePopup(feat, null);
                       }}
                     >
@@ -4029,6 +4361,21 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
               {pmtilesRenderData.vectorFeatures.map(({layer, feature}) => {
                 const isSelectedGis = selectedGisFeat?.id === feature.id;
                 if (feature.geometryType === 'Polygon') {
+                  let fMinX = Infinity, fMaxX = -Infinity, fMinY = Infinity, fMaxY = -Infinity;
+                  for (const c of feature.coords) {
+                    if (c.x < fMinX) fMinX = c.x;
+                    if (c.x > fMaxX) fMaxX = c.x;
+                    if (c.y < fMinY) fMinY = c.y;
+                    if (c.y > fMaxY) fMaxY = c.y;
+                  }
+                  if (
+                    fMaxX < worldViewBounds.minX ||
+                    fMinX > worldViewBounds.maxX ||
+                    fMaxY < worldViewBounds.minY ||
+                    fMinY > worldViewBounds.maxY
+                  ) {
+                    return null;
+                  }
                   const ptsAttr = feature.coords
                     .map((c) => {
                       const s = worldToScreen(c.x, c.y);
@@ -4048,12 +4395,28 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                       className="cursor-pointer"
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (shouldIgnoreNodeClick()) return;
                         openGisFeaturePopup(feature, null);
                       }}
                     />
                   );
                 }
                 if (feature.geometryType === 'LineString') {
+                  let fMinX = Infinity, fMaxX = -Infinity, fMinY = Infinity, fMaxY = -Infinity;
+                  for (const c of feature.coords) {
+                    if (c.x < fMinX) fMinX = c.x;
+                    if (c.x > fMaxX) fMaxX = c.x;
+                    if (c.y < fMinY) fMinY = c.y;
+                    if (c.y > fMaxY) fMaxY = c.y;
+                  }
+                  if (
+                    fMaxX < worldViewBounds.minX ||
+                    fMinX > worldViewBounds.maxX ||
+                    fMaxY < worldViewBounds.minY ||
+                    fMinY > worldViewBounds.maxY
+                  ) {
+                    return null;
+                  }
                   const ptsAttr = feature.coords
                     .map((c) => {
                       const s = worldToScreen(c.x, c.y);
@@ -4079,6 +4442,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                         className="cursor-pointer"
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (shouldIgnoreNodeClick()) return;
                           openGisFeaturePopup(feature, null);
                         }}
                       />
@@ -4097,6 +4461,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                     className="cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (shouldIgnoreNodeClick()) return;
                       openGisFeaturePopup(feature, null);
                     }}
                   >
@@ -4128,6 +4493,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                     className="cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (shouldIgnoreNodeClick()) return;
                       openGisFeaturePopup(selectedGisFeat, idx);
                     }}
                   >
@@ -4300,6 +4666,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                 className="cursor-pointer"
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (shouldIgnoreNodeClick()) return;
                   if (isDelete && onDeleteStructure) {
                     onDeleteStructure(st.id);
                   } else {
@@ -4407,19 +4774,16 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
               (isHighlightedSt || pt.name === station.stationName);
             const isStakeoutTarget = pt.id === stakeoutTargetId;
             const isSelected = pt.id === selectedPtId;
-            const draftOrderIdx = draftLineIds.indexOf(pt.id);
-            const cadOrderIdx = cadActivePointIds.indexOf(pt.id);
-            const activeOrderNum =
-              draftOrderIdx >= 0 ? draftOrderIdx + 1 : cadOrderIdx >= 0 ? cadOrderIdx + 1 : 0;
+            const activeOrderNum = activeOrderMap.get(pt.id) ?? 0;
             const isInDraft = activeOrderNum > 0;
             const isLastObserved =
               !isStation &&
               (lastObservedName
                 ? pt.name === lastObservedName
                 : observations[0]?.targetName === pt.name);
-            const ptPhotoCount = photos.filter(
-              (ph) => ph.pointId === pt.id || ph.pointName === pt.name
-            ).length;
+            const ptPhotoCount =
+              (photoCountMaps.byId.get(pt.id) ?? 0) ||
+              (photoCountMaps.byName.get(pt.name) ?? 0);
 
             return (
               <g
@@ -4430,6 +4794,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                 className="cursor-pointer"
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (shouldIgnoreNodeClick()) return;
                   if (interactionMode === 'place_structure' && onPlaceStructure) {
                     onPlaceStructure({
                       kind: structureKindDraft,
@@ -4629,6 +4994,10 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                   pointerEvents={interactionMode === 'add_memo' ? 'none' : undefined}
                   className={interactionMode === 'delete_item' ? 'cursor-pointer' : undefined}
                   onClick={(e) => {
+                    if (shouldIgnoreNodeClick()) {
+                      e.stopPropagation();
+                      return;
+                    }
                     if (interactionMode === 'delete_item' && onDeleteMemo) {
                       e.stopPropagation();
                       onDeleteMemo(memo.id);
@@ -4681,6 +5050,10 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                 pointerEvents={interactionMode === 'add_memo' ? 'none' : undefined}
                 className={interactionMode === 'delete_item' ? 'cursor-pointer' : undefined}
                 onClick={(e) => {
+                  if (shouldIgnoreNodeClick()) {
+                    e.stopPropagation();
+                    return;
+                  }
                   if (interactionMode === 'delete_item' && onDeleteMemo) {
                     e.stopPropagation();
                     onDeleteMemo(memo.id);
@@ -4941,6 +5314,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
             </>
           )}
         </svg>
+        </div>
 
         {/* Smartphone GPS Live Readout & Quick Actions Bar */}
         {gpsEnabled && (

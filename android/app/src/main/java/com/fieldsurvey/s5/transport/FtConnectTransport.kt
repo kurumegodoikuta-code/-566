@@ -7,6 +7,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -267,6 +268,10 @@ class FtConnectTransport(
             put("type", type)
             builder()
         }.toString()
+        // バグレポート(logcat)にもアプリ側の判断が残るようにする。測距値・座標は ft_log に含めない。
+        if (type == "ft_log" || type == "linkdown") {
+            Log.i("S5FT", JSONObject(json).optString("message", json).take(400))
+        }
         scope.launch {
             _events.emit(json)
         }
@@ -991,9 +996,6 @@ class FtConnectTransport(
         if (appType == cachedTargetType) cachedWireTargetType else appTypeToWire(appType)
 
     private suspend fun setLockModeRaw(lockMode: Int): Boolean {
-        // Autolock にする前に、この接続でまだ設定を確定していなければ先に確定する
-        // （ロックする前なので再サーチは起きない）
-        if (lockMode != 0) ensureSettingsCommittedLocked()
         val lockRes = runCatching {
             requestRawIpc(MSG_SET_LOCK_MODE, MSG_SET_LOCK_MODE_RESPONSE, Bundle().apply {
                 putInt("target_lock_mode", appLockToWire(lockMode))
@@ -1057,9 +1059,6 @@ class FtConnectTransport(
      */
     private suspend fun ensureSettingsCommittedLocked() {
         if (settingsCommitted || !isConnected) return
-        // すでに Autolock（追尾中の可能性あり）なら 10210 を送らない。
-        // 10210 はターゲットを再設定するため、ロック中に送ると機器がプリズムを再サーチしてしまう。
-        if (autolockConfirmed || cachedTargetLockMode != 0) return
         pauseMonitoringLocked()
         if (!settingsLoadedFromService) {
             runCatching { requestRawIpc(MSG_GET_SETTING_PARAM, MSG_GET_SETTING_PARAM_RESPONSE, null, 3000) }
